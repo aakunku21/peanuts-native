@@ -1,7 +1,6 @@
 # A development APK of Peanuts Native (-PnxAppId=<suffix>): its own package, label and data, installed beside the release app. Run by hand (Actions > dev-apk > Run workflow).
 # The real on-device packer is built (peanuts/scripts/ondevice-stage.sh), so the APK prepares games on the phone as the release does.
-# The signing key is the runner's debug key, kept between runs in the Actions cache so an update installs over the last build (a cache that was evicted gives a new key:
-# then uninstall the dev app first, which only removes the dev app's data).
+# The signing key is a fixed debug keystore kept as the repository secret DEBUG_KEYSTORE_B64 (base64, alias androiddebugkey, password android), so each build installs over the last.
 name: dev-apk
 
 on:
@@ -47,11 +46,13 @@ jobs:
           "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-36" "build-tools;36.0.0"
           echo "ANDROID_NDK_HOME=$SDK/ndk/28.2.13676358" >> "$GITHUB_ENV"
           echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
-      - name: Debug signing key (kept between runs)
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: dev-apk-debug-keystore-v1
+      - name: Signing key (the repository secret DEBUG_KEYSTORE_B64)
+        env:
+          KS: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          [ -n "$KS" ] || { echo "The repository secret DEBUG_KEYSTORE_B64 is not set: a build with a random key cannot update the installed app. Add it under Settings > Secrets and variables > Actions."; exit 1; }
+          for d in "$HOME/.android" "${ANDROID_USER_HOME:-$HOME/.android}"; do mkdir -p "$d"; printf '%s' "$KS" | base64 -d > "$d/debug.keystore"; done
+          keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android | tail -2
       # The stage (Python, translator, SPIRV-Tools) takes most of a run and changes only with the packer's own sources: kept between runs, keyed by those sources
       # (the Gradle build checks the stage's libraries against this tree's sources, so a stale stage stops the build instead of passing)
       - name: On-device packer stage (cache)
