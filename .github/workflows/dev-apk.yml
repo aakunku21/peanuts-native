@@ -66,12 +66,25 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/work"
           zsh peanuts/scripts/ondevice-stage.sh "$RUNNER_TEMP/work" all
+      # Gradle's downloads (Maven Central answers a busy runner with 429): kept between runs, so a run downloads little
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: dev-apk-gradle-${{ hashFiles('android/app/*.gradle', 'android/app/gradle.properties', 'android/app/gradle/wrapper/gradle-wrapper.properties') }}
       - name: Build the APK
         working-directory: android/app
         run: |
           APPID='${{ inputs.app_id }}'
           [[ "$APPID" =~ ^[a-z][a-z0-9]*$ ]] || { echo "app_id must be lower-case letters and digits"; exit 1; }
-          ./gradlew --no-daemon -PnxApp=peanuts -PnxAppId="$APPID" -PnxVersion='${{ inputs.version }}' -PnxPackStage="$RUNNER_TEMP/work/stage" apk
+          # (a download refused with 429 is tried again after a wait; any other failure stops the run at once)
+          for try in 1 2 3 4; do
+            ./gradlew --no-daemon -PnxApp=peanuts -PnxAppId="$APPID" -PnxVersion='${{ inputs.version }}' -PnxPackStage="$RUNNER_TEMP/work/stage" apk 2>&1 | tee "$RUNNER_TEMP/gradle.log" && break
+            grep -q 'status code 429' "$RUNNER_TEMP/gradle.log" && [ "$try" -lt 4 ] || exit 1
+            echo "Too many requests: waiting before try $((try + 1))"; sleep $((try * 90))
+          done
           ls -la out
       - name: Package name and size
         run: |
