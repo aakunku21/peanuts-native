@@ -2737,6 +2737,9 @@ static struct { int open; isnap base; VkPipeline ipipe; uint32_t wv, wp; VkDevic
     // the fast join (inst_fast): the moved block's uniform slots and their addresses at the run's first draw, the state generation, the draw's own records
     int fast, iv, ip; vka_range uv, up; uint32_t gen; uint64_t ibuf; int32_t prim, itype; int has_rt, has_sc; p_set_rt rt; p_scissor sc; } RUN;
 static uint64_t g_inst_runs, g_inst_joined, g_inst_falls, g_inst_fast;
+// DM_VK_PROF=1 with DM_VK_INSTANCE: why draws are not instanced (inst_why: counted on the replay thread, printed and cleared with the draw path line). g_ic_no: draws that are no
+// candidate, by the first condition they miss; g_ic: candidates by what they met
+static uint64_t g_ic_no[10], g_ic[12];
 static int inst_snap(isnap *s, VkPipeline p, VkBuffer ib, VkDeviceSize io, VkIndexType it, const p_draw_idx *di, const vka_dstate *d) {
     if (g_w.n > 64) return s->valid = 0;
     s->mem_gen = vka_gmem_gen();   // PEANUTS: bounded draw ranges + pair gen
@@ -2872,6 +2875,19 @@ static void dprof_take(dprof *last, dprof *d) {   // the timed draws since the r
 }
 static double tick_us(void) { uint64_t f; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); return 1e6 / (double)f; }
 static const char *g_pt_nm[8] = {"resolve", "layout", "images+pass+key", "vertex input", "pipeline", "sets", "vertex buffers+dynamic", "draw"};
+void vka_draw_inst_why(char *b, size_t n) {   // PEANUTS: DM_VK_PROF with DM_VK_INSTANCE: its own line (it is long), cleared when written
+    if (n) b[0] = 0;
+    if (g_inst_on && g_prof_all) {
+        snprintf(b, n, "%llu draws seen; no candidate: %llu mesh or no draw record, %llu indirect, %llu expanded, %llu instances or base instance, %llu other stages, "
+                      "%llu discard or capture, %llu vertex input, %llu retyped inputs or variant, %llu layout or no encoder, %llu no index range; candidates: %llu not the open run's next, %llu with nothing to start from; "
+                      "starts tried %llu: %llu other pipeline, %llu pipeline not bound, %llu recorded in between, %llu other mesh or streams, %llu descriptors differ beyond one moved block, %llu would start",
+                      (unsigned long long)g_ic[0], (unsigned long long)g_ic_no[0], (unsigned long long)g_ic_no[1], (unsigned long long)g_ic_no[2], (unsigned long long)g_ic_no[3], (unsigned long long)g_ic_no[4],
+                      (unsigned long long)g_ic_no[5], (unsigned long long)g_ic_no[6], (unsigned long long)g_ic_no[7], (unsigned long long)g_ic_no[8], (unsigned long long)g_ic_no[9],
+                      (unsigned long long)g_ic[1], (unsigned long long)g_ic[2], (unsigned long long)g_ic[3], (unsigned long long)g_ic[4], (unsigned long long)g_ic[5], (unsigned long long)g_ic[6],
+                      (unsigned long long)g_ic[7], (unsigned long long)g_ic[8], (unsigned long long)g_ic[9]);
+        memset(g_ic_no, 0, sizeof g_ic_no); memset(g_ic, 0, sizeof g_ic);
+    }
+}
 void vka_draw_prof(char *b, size_t n, double draws) {
     static dprof last; dprof d; dprof_take(&last, &d);
     if (!g_prof_all || draws <= 0 || !d.n) { if (n) b[0] = 0; return; }
@@ -3521,6 +3537,13 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
                 && V.vin_dyn && !VI.instance_stream && V.max_vin_bindings > INST_BIND && V.props.limits.maxVertexInputAttributes > INST_LOC   // PEANUTS: bounded draw ranges
                 && !(k.vin_u | k.vin_s) && k.fs_variant == DMSH_VK_MOD_BASE && lay.push && vka_enc_on() && inst_ib(di, &i_ib, &i_io, &i_it);
     int ijoin = icand && RUN.open && p == RUN.base.p && DY.valid && DY.pipe == RUN.ipipe && vka_enc_total() == RUN.mark && inst_same_draw(&RUN.base, i_ib, i_io, i_it, di, d);
+    if (g_inst_on && g_prof_all) {   // PEANUTS: why a draw is not instanced (DM_VK_PROF)
+        g_ic[0]++;
+        if (!icand) g_ic_no[mesh || !di ? 0 : di->ind ? 1 : expand ? 2 : di->instances > 1 || d->b.base_instance ? 3 : !sh[1] || sh[2] || sh[3] || sh[4] ? 4 : d->rast_discard || tfc ? 5
+                            : VI.instance_stream || !V.vin_dyn ? 6 : (k.vin_u | k.vin_s) || k.fs_variant != DMSH_VK_MOD_BASE ? 7 : !lay.push || !vka_enc_on() ? 8 : 9]++;
+        else if (RUN.open && !ijoin) g_ic[1]++;   // a run is open and this draw is not its next
+        else if (!RUN.open && !g_ia.valid) g_ic[2]++;   // nothing to start a run from
+    }
     if (!ijoin) {
         if (RUN.open) inst_close();
         if (!DY.valid || !g_dyn_filter || DY.pipe != p) { vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); DY.pipe = p; VB.vin_stale = 1; }
@@ -3542,6 +3565,11 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
                 if (!sets_push(&lay, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dry_pool)) { g_skipped++; return; }
             }
         } else {   // a run from the last draw drawn alone: the same draw with the object block moved
+            if (g_prof_all) {   // PEANUTS: DM_VK_PROF: what stopped a run from starting at this draw
+                uint32_t dw_a, dw_b; int64_t dd; g_ic[3]++;
+                if (p != g_ia.p) g_ic[4]++; else if (DY.pipe != p) g_ic[5]++; else if (vka_enc_total() != g_ia.mark) g_ic[6]++;
+                else if (!inst_same_draw(&g_ia, i_ib, i_io, i_it, di, d)) g_ic[7]++; else if (inst_cmp(&g_ia, &dw_a, &dw_b, &dd, 0) != 2) g_ic[8]++; else g_ic[9]++;
+            }
             istart = !g_dry_pool && p == g_ia.p && DY.pipe == p && vka_enc_total() == g_ia.mark && inst_same_draw(&g_ia, i_ib, i_io, i_it, di, d)
                      && inst_cmp(&g_ia, &i_wv, &i_wp, &i_d, 0) == 2 && !(VI.zero && VI.zb == INST_BIND) && VI.nb < 33 && VI.na < 32;
             vka_shader *vv = istart ? inst_variant(sh[0], g_w.w[i_wv].dstBinding) : NULL, *vp = vv ? inst_variant(sh[1], g_w.w[i_wp].dstBinding) : NULL;
