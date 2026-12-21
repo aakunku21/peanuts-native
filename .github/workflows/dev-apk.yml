@@ -52,7 +52,16 @@ jobs:
         with:
           path: ~/.android/debug.keystore
           key: dev-apk-debug-keystore-v1
+      # The stage (Python, translator, SPIRV-Tools) takes most of a run and changes only with the packer's own sources: kept between runs, keyed by those sources
+      # (the Gradle build checks the stage's libraries against this tree's sources, so a stale stage stops the build instead of passing)
+      - name: On-device packer stage (cache)
+        id: stage
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/work
+          key: dev-apk-stage-${{ hashFiles('android/ondevice/**', 'peanuts/scripts/ondevice-stage.sh', 'dm/gfx/tools/dmsh_xlate_android/**', 'dm/third_party/**', 'dm/peanuts/pack_worker/**', 'dm/tools/rwspin_native/**', 'dm/gfx/tools/vk_android_spv_native/**', 'dm/gfx/tools/cra_unscramble.c') }}
       - name: On-device packer stage
+        if: steps.stage.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/work"
           zsh peanuts/scripts/ondevice-stage.sh "$RUNNER_TEMP/work" all
