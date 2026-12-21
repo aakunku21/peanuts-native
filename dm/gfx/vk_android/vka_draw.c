@@ -2789,6 +2789,36 @@ static int inst_cmp(const isnap *s, uint32_t *wv, uint32_t *wp, int64_t *delta, 
     if (fixed && (v != *wv || f != *wp)) return 0;
     *wv = v; *wp = f; *delta = dv; return 2;
 }
+// PEANUTS: DM_VK_PROF: why g_w is not snapshot s's draw with one vertex and one pixel block moved by the same amount (inst_cmp's refusals, counted by kind):
+// 0 the write counts differ, 1 a binding or type differs, 2 a texture, sampler or texel buffer or storage buffer differs, 3 a uniform buffer differs in its buffer or range,
+// 4 more than two uniform blocks moved, 5 none moved, 6 only a vertex-stage block moved, 7 only a fragment-stage block moved, 8 two moved in the same stage or elsewhere,
+// 9 the two moved by different amounts, 10 would take
+static uint64_t g_ic_why[11];
+static void inst_cmp_why(const isnap *s) {
+    if (g_w.n != s->nw) { g_ic_why[0]++; return; }
+    int nd = 0; uint32_t m[3] = {0, 0, 0};
+    for (uint32_t i = 0; i < g_w.n; i++) {
+        const VkWriteDescriptorSet *w = &g_w.w[i]; const ikw *k = &s->w[i];
+        if ((w->dstBinding | w->dstArrayElement << 16) != k->binding || w->descriptorType != k->type) { g_ic_why[1]++; return; }
+        uint64_t a, b, c;
+        if (w->pBufferInfo) { a = (uint64_t)w->pBufferInfo->buffer; b = w->pBufferInfo->offset; c = w->pBufferInfo->range; }
+        else if (w->pImageInfo) { a = (uint64_t)w->pImageInfo->sampler; b = (uint64_t)w->pImageInfo->imageView; c = w->pImageInfo->imageLayout; }
+        else { a = w->pTexelBufferView ? (uint64_t)*w->pTexelBufferView : 0; b = c = 0; }
+        if (a == k->a && b == k->b && c == k->c) continue;
+        if (w->descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) { g_ic_why[2]++; return; }
+        if (a != k->a || c != k->c) { g_ic_why[3]++; return; }
+        if (nd == 3) { g_ic_why[4]++; return; }
+        m[nd++] = i;
+    }
+    if (nd == 0) { g_ic_why[5]++; return; }
+    if (nd > 2) { g_ic_why[4]++; return; }
+    int vs = g_w.w[m[0]].dstBinding < DMSH_VK_STAGE_BINDINGS, fs = nd == 2 ? g_w.w[m[1]].dstBinding >= DMSH_VK_STAGE_FS * DMSH_VK_STAGE_BINDINGS && g_w.w[m[1]].dstBinding < (DMSH_VK_STAGE_FS + 1) * DMSH_VK_STAGE_BINDINGS
+                                       : g_w.w[m[0]].dstBinding >= DMSH_VK_STAGE_FS * DMSH_VK_STAGE_BINDINGS && g_w.w[m[0]].dstBinding < (DMSH_VK_STAGE_FS + 1) * DMSH_VK_STAGE_BINDINGS;
+    if (nd == 1) { g_ic_why[vs ? 6 : fs ? 7 : 8]++; return; }
+    if (!vs || !fs) { g_ic_why[8]++; return; }
+    int64_t dv = (int64_t)g_w.bi[m[0]].offset - (int64_t)s->w[m[0]].b, dp = (int64_t)g_w.bi[m[1]].offset - (int64_t)s->w[m[1]].b;
+    g_ic_why[dv != dp ? 9 : 10]++;
+}
 // The instanced variant of shader s with the block at binding moved (NULL = none: the rewrite refused it)
 static vka_shader *inst_variant_make(vka_shader *s, uint32_t binding);
 // The frame path and the prewarm threads (instanced variants in the prewarm list: vka_inst_variant) share the cache, so one variant is made once
@@ -2885,6 +2915,12 @@ void vka_draw_inst_why(char *b, size_t n) {   // PEANUTS: DM_VK_PROF with DM_VK_
                       (unsigned long long)g_ic_no[5], (unsigned long long)g_ic_no[6], (unsigned long long)g_ic_no[7], (unsigned long long)g_ic_no[8], (unsigned long long)g_ic_no[9],
                       (unsigned long long)g_ic[1], (unsigned long long)g_ic[2], (unsigned long long)g_ic[3], (unsigned long long)g_ic[4], (unsigned long long)g_ic[5], (unsigned long long)g_ic[6],
                       (unsigned long long)g_ic[7], (unsigned long long)g_ic[8], (unsigned long long)g_ic[9]);
+        size_t o = strlen(b);
+        if (o < n) snprintf(b + o, n - o, "; descriptors differ beyond one moved block (same mesh, nothing recorded between): count differs %llu, binding or type %llu, texture/sampler/texel/storage buffer %llu, uniform buffer or range %llu, "
+                            "more than two blocks moved %llu, none moved %llu, vertex block only %llu, fragment block only %llu, two in one stage %llu, moved by different amounts %llu, would take %llu",
+                            (unsigned long long)g_ic_why[0], (unsigned long long)g_ic_why[1], (unsigned long long)g_ic_why[2], (unsigned long long)g_ic_why[3], (unsigned long long)g_ic_why[4], (unsigned long long)g_ic_why[5],
+                            (unsigned long long)g_ic_why[6], (unsigned long long)g_ic_why[7], (unsigned long long)g_ic_why[8], (unsigned long long)g_ic_why[9], (unsigned long long)g_ic_why[10]);
+        memset(g_ic_why, 0, sizeof g_ic_why);
         memset(g_ic_no, 0, sizeof g_ic_no); memset(g_ic, 0, sizeof g_ic);
     }
 }
@@ -3568,7 +3604,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             if (g_prof_all) {   // PEANUTS: DM_VK_PROF: what stopped a run from starting at this draw
                 uint32_t dw_a, dw_b; int64_t dd; g_ic[3]++;
                 if (p != g_ia.p) g_ic[4]++; else if (DY.pipe != p) g_ic[5]++; else if (vka_enc_total() != g_ia.mark) g_ic[6]++;
-                else if (!inst_same_draw(&g_ia, i_ib, i_io, i_it, di, d)) g_ic[7]++; else if (inst_cmp(&g_ia, &dw_a, &dw_b, &dd, 0) != 2) g_ic[8]++; else g_ic[9]++;
+                else if (!inst_same_draw(&g_ia, i_ib, i_io, i_it, di, d)) g_ic[7]++; else if (inst_cmp(&g_ia, &dw_a, &dw_b, &dd, 0) != 2) { g_ic[8]++; inst_cmp_why(&g_ia); } else g_ic[9]++;
             }
             istart = !g_dry_pool && p == g_ia.p && DY.pipe == p && vka_enc_total() == g_ia.mark && inst_same_draw(&g_ia, i_ib, i_io, i_it, di, d)
                      && inst_cmp(&g_ia, &i_wv, &i_wp, &i_d, 0) == 2 && !(VI.zero && VI.zb == INST_BIND) && VI.nb < 33 && VI.na < 32;
