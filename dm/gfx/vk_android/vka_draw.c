@@ -2740,6 +2740,8 @@ static uint64_t g_inst_runs, g_inst_joined, g_inst_falls, g_inst_fast, g_inst_vr
 // DM_VK_PROF=1 with DM_VK_INSTANCE: why draws are not instanced (inst_why: counted on the replay thread, printed and cleared with the draw path line). g_ic_no: draws that are no
 // candidate, by the first condition they miss; g_ic: candidates by what they met
 static uint64_t g_ic_no[10], g_ic[12];
+enum { IV_MAX = 1024 };
+static uint64_t g_is[6];   // starts that did not start: [0] variant cache full, [1] no vertex variant, [2] no pixel variant, [3] no pipeline, [4] window or scratch, [5] started
 static int inst_snap(isnap *s, VkPipeline p, VkBuffer ib, VkDeviceSize io, VkIndexType it, const p_draw_idx *di, const vka_dstate *d) {
     if (g_w.n > 64) return s->valid = 0;
     s->mem_gen = vka_gmem_gen();   // PEANUTS: bounded draw ranges + pair gen
@@ -2830,9 +2832,9 @@ static pthread_mutex_t g_ivmu = PTHREAD_MUTEX_INITIALIZER;
 static vka_shader *inst_variant(vka_shader *s, uint32_t binding) { pthread_mutex_lock(&g_ivmu); vka_shader *v = inst_variant_make(s, binding); pthread_mutex_unlock(&g_ivmu); return v; }
 vka_shader *vka_inst_variant(vka_shader *s, uint32_t binding) { return VKA_ENV("DM_VK_INSTANCE", 0) ? inst_variant(s, binding) : NULL; }
 static vka_shader *inst_variant_make(vka_shader *s, uint32_t binding) {
-    static struct { uint64_t key; uint32_t binding; vka_shader *v; } cache[128]; static int ncache;
+    static struct { uint64_t key; uint32_t binding; vka_shader *v; } cache[IV_MAX]; static int ncache;   // PEANUTS: IV_MAX (128 before: a game with many shaders filled it, and a shader that asked after that was never instanced)
     for (int i = 0; i < ncache; i++) if (cache[i].key == s->key && cache[i].binding == binding) return cache[i].v;
-    if (ncache == 128) return NULL;
+    if (ncache == IV_MAX) { g_is[0]++; return NULL; }
     vka_shader *v = NULL;
     // DM_VK_INST_DENY=<hex key>[,<hex key>…] (diagnostic): shaders that are never instanced, as a pair without a variant is not. Read when a shader first asks, so a change takes
     // a new game start; for finding which shader's variant draws wrong (the keys are in the "instanced runs: variant of" lines)
@@ -2928,6 +2930,9 @@ void vka_draw_inst_why(char *b, size_t n) {   // PEANUTS: DM_VK_PROF with DM_VK_
                             (unsigned long long)g_ic_why[0], (unsigned long long)g_ic_why[1], (unsigned long long)g_ic_why[2], (unsigned long long)g_ic_why[3], (unsigned long long)g_ic_why[4], (unsigned long long)g_ic_why[5],
                             (unsigned long long)g_ic_why[6], (unsigned long long)g_ic_why[7], (unsigned long long)g_ic_why[8], (unsigned long long)g_ic_why[9], (unsigned long long)g_ic_why[10]);
         memset(g_ic_why, 0, sizeof g_ic_why);
+        if (o < n) snprintf(b + o, n - o, "; of the draws that would start a run: variant cache full %llu, no vertex variant %llu, no pixel variant %llu, no pipeline %llu, window or scratch %llu, started %llu",
+                                               (unsigned long long)g_is[0], (unsigned long long)g_is[1], (unsigned long long)g_is[2], (unsigned long long)g_is[3], (unsigned long long)g_is[4], (unsigned long long)g_is[5]);
+        memset(g_is, 0, sizeof g_is);
         memset(g_ic_no, 0, sizeof g_ic_no); memset(g_ic, 0, sizeof g_ic);
     }
 }
@@ -3618,7 +3623,9 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             int vonly = istart && i_wp == INST_NOWP;   // PEANUTS: DM_VK_INST_VONLY: only the vertex stage moves: the pixel shader is the draw's own
             vka_shader *vv = istart ? inst_variant(sh[0], g_w.w[i_wv].dstBinding) : NULL, *vp = vv ? (vonly ? sh[1] : inst_variant(sh[1], g_w.w[i_wp].dstBinding)) : NULL;
             VkPipeline ip = VK_NULL_HANDLE; VkDeviceSize wv = 0, wp = 0;
+            if (g_prof_all && istart) { if (!vv) g_is[1]++; else if (!vp) g_is[2]++; }
             if (vp) { vka_shader *ishv[VKA_NSTAGE]; memcpy(ishv, sh, sizeof ishv); ishv[0] = vv; ishv[1] = vp; ip = vka_gfx_pipeline(ishv, &lay, &k); }
+            if (g_prof_all && vp && !ip) g_is[3]++;
             if (ip) {   // the windows: the block's buffer from the run's first offset, up to 64 KB (the translator's data[4096])
                 VkBuffer b; VkDeviceSize o; uint64_t r;
                 if (g_w.ad[i_wv] && (r = vka_addr_run(g_w.ad[i_wv], 65536, &b, &o)) && b == g_w.bi[i_wv].buffer && o == g_w.bi[i_wv].offset) wv = (r > 65536 ? 65536 : r) & ~(VkDeviceSize)15;
@@ -3627,6 +3634,8 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             }
             istart = ip && wv >= g_w.bi[i_wv].range && (vonly || wp >= g_w.bi[i_wp].range) && inst_snap(&RUN.base, p, i_ib, i_io, i_it, di, d)
                      && vka_scratch(4 * INST_CAP, 16, &i_ta) && vka_scratch(20, 4, &i_aa);
+            if (g_prof_all && ip && !istart) g_is[4]++;
+            if (g_prof_all && istart) g_is[5]++;
             if (istart) {
                 vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ip); DY.pipe = ip; VB.valid = 0;
                 g_w.bi[i_wv].range = wv; if (!vonly) g_w.bi[i_wp].range = wp;
