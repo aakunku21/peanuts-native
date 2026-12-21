@@ -2797,6 +2797,15 @@ static vka_shader *inst_variant_make(vka_shader *s, uint32_t binding) {
     for (int i = 0; i < ncache; i++) if (cache[i].key == s->key && cache[i].binding == binding) return cache[i].v;
     if (ncache == 128) return NULL;
     vka_shader *v = NULL;
+    // DM_VK_INST_DENY=<hex key>[,<hex key>…] (diagnostic): shaders that are never instanced, as a pair without a variant is not. Read when a shader first asks, so a change takes
+    // a new game start; for finding which shader's variant draws wrong (the keys are in the "instanced runs: variant of" lines)
+    char deny[512];
+    if (vka_env_str("DM_VK_INST_DENY", deny, sizeof deny)) for (const char *q = deny; *q;) {
+        char *e; unsigned long long k = strtoull(q, &e, 16);
+        if (e == q) { q++; continue; }
+        if (k == (unsigned long long)s->key) { cache[ncache].key = s->key; cache[ncache].binding = binding; cache[ncache++].v = NULL; return NULL; }
+        q = e;
+    }
     {   // made from the library's SPIR-V (vka_spv_instance)
         VkShaderModule m = vka_shader_inst_module(s, binding, 30);
         if (m && (v = calloc(1, sizeof *v))) {
