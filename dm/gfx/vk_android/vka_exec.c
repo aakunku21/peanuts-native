@@ -45,6 +45,7 @@ static int g_origin_ll = 1, g_queue_origin_ll = 1, g_depth_zero;
 _Atomic int vka_synclog_n;   // DM_VK_SYNCLOG: lines left (mtl_wait)
 #define g_synclog vka_synclog_n
 static double ms_now(void) { return (now_ns() % 1000000000000ull) / 1e6; }
+static void pl_report(char *b, size_t n, double frames);   // PEANUTS: DM_VK_PROF
 // Render conditions under render_cond (OP_RENDER_COND, rc_known), evaluated on the CPU at record time from the records in memory. A report reaches memory only when its
 // submission completes (post_run), so the replay keeps, per report address, the latest report recorded there: its kind and the number of the submission that recorded it
 // (open addressing, a power of two, grown at half full; one entry per address, so its size follows the game's distinct report addresses, not its reports). While that
@@ -153,6 +154,7 @@ void mtl_set_frame(uint64_t f) {
                      (unsigned long long)f, (g_stat_draws - d0) / n, (vka_n_rp - rp0) / n, (g_stat_ops - o0) / n, (g_n_pclear - pc0) / n, (vka_n_bar + vka_n_sbar - b0 - sb0) / n, (vka_n_bar - b0) / n, (vka_n_sbar - sb0) / n, (g_n_ub - ub0) / n, (g_n_sub - s0) / n, (g_n_sub - s0 + g_n_chunks - ch0) / n, (g_rec_ns - r0) / n / 1e6,
                      g_stat_draws > d0 ? (g_rec_ns - r0) / 1e3 / (double)(g_stat_draws - d0) : 0.0);
         { char pb[600]; void vka_draw_prof(char *b, size_t n, double draws); vka_draw_prof(pb, sizeof pb, (double)(g_stat_draws - d0)); if (pb[0]) VLOG("draw path per draw (us): %s", pb); { char iw[3000]; void vka_draw_inst_why(char *b, size_t n); vka_draw_inst_why(iw, sizeof iw); if (iw[0]) VLOG("instanced draws: %s", iw); }
+          pl_report(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb);   // PEANUTS: DM_VK_PROF
           vka_enc_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb);
           vka_floor_stats(pb, sizeof pb); if (pb[0]) VLOG("%s", pb);
           vka_rp_bar_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb);
@@ -1957,9 +1959,29 @@ static int mdi_rest(uint32_t op, const void *a, uint32_t size) {   // (a multi-d
     if (op == OP_DRAW_IDX) { if (size - 8 < sizeof(p_draw_idx)) return 0; const p_draw_idx *d = a; return d->mdi_cnt && d->mdi_i > 0 && vka_mdi_gpu(1, d->prim, d->mdi_n, d->mdi_stride); }
     return 0;
 }
+// PEANUTS: DM_VK_PROF: the replay thread's time by kind of record (a record's time runs from its start to the start of the next one, the draws' and the passes' included)
+static uint64_t g_pl_ns[OP_COUNT_], g_pl_n[OP_COUNT_], g_pl_t; static int g_pl_op = -1, g_pl_on;
+static const char *const g_pl_name[OP_COUNT_] = { "END", "JUMP", "BEGIN", "CALL", "SIGNAL_EVENT", "REPORT_COUNTER", "COPY_B2B", "UPDATE_UB", "SET_RT", "CLEAR_COLOR", "CLEAR_DS", "VIEWPORTS", "SCISSOR", "DEPTH_RANGE",
+    "BIND_PROGRAM", "BIND_STATE", "BIND_VATTR", "BIND_VSTREAM", "BIND_VBUF", "BIND_UBO", "BIND_SSBO", "BIND_TEX", "BIND_SAMP", "STENCIL", "POLY_OFFSET", "DRAW", "DRAW_IDX", "DISPATCH", "BARRIER",
+    "SET_TEX_POOL", "SET_SAMP_POOL", "COPY_B2T", "COPY_STRIDE", "BLEND_COLOR", "COPY_T2B", "BIND_IMG", "COPY_T2T", "RESET_COUNTER", "CLEAR_TEX", "CLEAR_BUF", "DEPTH_CLAMP", "RENDER_COND", "WAIT_EVENT", "WAIT_SYNC", "DLSS", "PATCH_SIZE" };
+static void pl_report(char *b, size_t n, double frames) {
+    b[0] = 0; if (!g_pl_on || frames <= 0) return;
+    uint64_t f; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); double ms = 1e3 / (double)f, all = 0; size_t o = 0;
+    for (int i = 0; i < OP_COUNT_; i++) all += (double)g_pl_ns[i];
+    o += (size_t)snprintf(b, n, "replay thread time by record (ms a frame, records a frame; %.2f ms in all):", all * ms / frames);
+    for (int k = 0; k < 8; k++) {   // the eight largest
+        int bi = -1; for (int i = 0; i < OP_COUNT_; i++) if (g_pl_ns[i] && (bi < 0 || g_pl_ns[i] > g_pl_ns[bi])) bi = i;
+        if (bi < 0 || o >= n) break;
+        o += (size_t)snprintf(b + o, n - o, " %s %.2f (%.0f)%s", g_pl_name[bi], (double)g_pl_ns[bi] * ms / frames, (double)g_pl_n[bi] / frames, k < 7 ? "," : "");
+        g_pl_ns[bi] = 0; g_pl_n[bi] = 0;
+    }
+    memset(g_pl_ns, 0, sizeof g_pl_ns); memset(g_pl_n, 0, sizeof g_pl_n);
+}
 static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk holds where it goes on)
+    if (depth == 0) { g_pl_on = VKA_ENV("DM_VK_PROF", 0) != 0; g_pl_op = -1; }   // PEANUTS: DM_VK_PROF
     for (;;) {
         op_hdr h; memcpy(&h, p, sizeof h);
+        if (g_pl_on) { uint64_t tn; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(tn)); if (g_pl_op >= 0) g_pl_ns[g_pl_op] += tn - g_pl_t; g_pl_op = h.op < OP_COUNT_ ? (int)h.op : -1; g_pl_t = tn; if (g_pl_op >= 0) g_pl_n[g_pl_op]++; }   // PEANUTS: DM_VK_PROF
         const void *a = p + 8;
         if ((h.op == OP_DRAW || h.op == OP_DRAW_IDX) && h.size >= 8 && mdi_rest(h.op, a, h.size)) { p += h.size; continue; }
         if (g_memu_cover && !memu_allowed(h.op) && !(h.op == OP_BARRIER && memu_cross())) g_memu_cover = 0;   // (mesh draws through compute: the look-ahead stopped here)
