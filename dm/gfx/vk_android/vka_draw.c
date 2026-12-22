@@ -2930,6 +2930,7 @@ void vka_draw_inst_why(char *b, size_t n) {   // PEANUTS: DM_VK_PROF with DM_VK_
                             (unsigned long long)g_ic_why[0], (unsigned long long)g_ic_why[1], (unsigned long long)g_ic_why[2], (unsigned long long)g_ic_why[3], (unsigned long long)g_ic_why[4], (unsigned long long)g_ic_why[5],
                             (unsigned long long)g_ic_why[6], (unsigned long long)g_ic_why[7], (unsigned long long)g_ic_why[8], (unsigned long long)g_ic_why[9], (unsigned long long)g_ic_why[10]);
         memset(g_ic_why, 0, sizeof g_ic_why);
+        o = strlen(b);
         if (o < n) snprintf(b + o, n - o, "; of the draws that would start a run: variant cache full %llu, no vertex variant %llu, no pixel variant %llu, no pipeline %llu, window or scratch %llu, started %llu",
                                                (unsigned long long)g_is[0], (unsigned long long)g_is[1], (unsigned long long)g_is[2], (unsigned long long)g_is[3], (unsigned long long)g_is[4], (unsigned long long)g_is[5]);
         memset(g_is, 0, sizeof g_is);
