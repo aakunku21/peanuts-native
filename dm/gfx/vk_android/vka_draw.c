@@ -2739,7 +2739,7 @@ static struct { int open; isnap base; VkPipeline ipipe; uint32_t wv, wp; VkDevic
 static uint64_t g_inst_runs, g_inst_joined, g_inst_falls, g_inst_fast, g_inst_vruns;   // g_inst_vruns: the runs of vertex-only moves (DM_VK_INST_VONLY)
 // DM_VK_PROF=1 with DM_VK_INSTANCE: why draws are not instanced (inst_why: counted on the replay thread, printed and cleared with the draw path line). g_ic_no: draws that are no
 // candidate, by the first condition they miss; g_ic: candidates by what they met
-static uint64_t g_ic_no[10], g_ic[12];
+static uint64_t g_ic_no[11], g_ic[12];
 enum { IV_MAX = 1024 };
 static uint64_t g_is[6];   // starts that did not start: [0] variant cache full, [1] no vertex variant, [2] no pixel variant, [3] no pipeline, [4] window or scratch, [5] started
 static int inst_snap(isnap *s, VkPipeline p, VkBuffer ib, VkDeviceSize io, VkIndexType it, const p_draw_idx *di, const vka_dstate *d) {
@@ -2918,11 +2918,11 @@ void vka_draw_inst_why(char *b, size_t n) {   // PEANUTS: DM_VK_PROF with DM_VK_
     if (n) b[0] = 0;
     if (g_inst_on && g_prof_all) {
         snprintf(b, n, "%llu draws seen; no candidate: %llu mesh or no draw record, %llu indirect, %llu expanded, %llu instances or base instance, %llu other stages, "
-                      "%llu discard or capture, %llu vertex input, %llu retyped inputs or variant, %llu layout or no encoder, %llu no index range; candidates: %llu not the open run's next, %llu with nothing to start from; "
+                      "%llu discard or capture, %llu vertex input, %llu retyped vertex inputs, %llu layout or no encoder, %llu no index range, %llu pixel shader variant; candidates: %llu not the open run's next (%llu other pipeline, %llu recorded since), %llu with nothing to start from; "
                       "starts tried %llu: %llu other pipeline, %llu pipeline not bound, %llu recorded in between, %llu other mesh or streams, %llu descriptors differ beyond one moved block, %llu would start",
                       (unsigned long long)g_ic[0], (unsigned long long)g_ic_no[0], (unsigned long long)g_ic_no[1], (unsigned long long)g_ic_no[2], (unsigned long long)g_ic_no[3], (unsigned long long)g_ic_no[4],
-                      (unsigned long long)g_ic_no[5], (unsigned long long)g_ic_no[6], (unsigned long long)g_ic_no[7], (unsigned long long)g_ic_no[8], (unsigned long long)g_ic_no[9],
-                      (unsigned long long)g_ic[1], (unsigned long long)g_ic[2], (unsigned long long)g_ic[3], (unsigned long long)g_ic[4], (unsigned long long)g_ic[5], (unsigned long long)g_ic[6],
+                      (unsigned long long)g_ic_no[5], (unsigned long long)g_ic_no[6], (unsigned long long)g_ic_no[7], (unsigned long long)g_ic_no[8], (unsigned long long)g_ic_no[9], (unsigned long long)g_ic_no[10],
+                      (unsigned long long)g_ic[1], (unsigned long long)g_ic[10], (unsigned long long)g_ic[11], (unsigned long long)g_ic[2], (unsigned long long)g_ic[3], (unsigned long long)g_ic[4], (unsigned long long)g_ic[5], (unsigned long long)g_ic[6],
                       (unsigned long long)g_ic[7], (unsigned long long)g_ic[8], (unsigned long long)g_ic[9]);
         size_t o = strlen(b);
         if (o < n) snprintf(b + o, n - o, "; descriptors differ beyond one moved block (same mesh, nothing recorded between): count differs %llu, binding or type %llu, texture/sampler/texel/storage buffer %llu, uniform buffer or range %llu, "
@@ -2942,6 +2942,7 @@ void vka_draw_prof(char *b, size_t n, double draws) {
     double us = tick_us() / (double)d.n;
     const char **nm = g_pt_nm;
     size_t o = 0; for (int i = 0; i < 8 && o < n; i++) o += snprintf(b + o, n - o, "%s%s %.2f", i ? ", " : "", nm[i], d.pt[i] * us);
+    if (o < n) o += snprintf(b + o, n - o, "; the whole draw call (every draw, joined ones too) %.2f", d.tot * us);
     if (o < n) o += snprintf(b + o, n - o, "; pushes %.0f%% skipped as the last one", g_pd_skip + g_pd_push ? 100.0 * g_pd_skip / (double)(g_pd_skip + g_pd_push) : 0.0);
     g_pd_skip = g_pd_push = 0;
     if (o < n) o += snprintf(b + o, n - o, "; sets: walk %.2f, writes %.2f (driver segments %.2f, %.1f images %.2f), push %.2f", d.ps[0] * us, d.ps[1] * us, d.ps[3] * us, d.ps[5] / (double)d.n, d.ps[4] * us, d.ps[2] * us);
@@ -3588,8 +3589,8 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     if (g_inst_on && g_prof_all) {   // PEANUTS: why a draw is not instanced (DM_VK_PROF)
         g_ic[0]++;
         if (!icand) g_ic_no[mesh || !di ? 0 : di->ind ? 1 : expand ? 2 : di->instances > 1 || d->b.base_instance ? 3 : !sh[1] || sh[2] || sh[3] || sh[4] ? 4 : d->rast_discard || tfc ? 5
-                            : VI.instance_stream || !V.vin_dyn ? 6 : (k.vin_u | k.vin_s) || k.fs_variant != DMSH_VK_MOD_BASE ? 7 : !lay.push || !vka_enc_on() ? 8 : 9]++;
-        else if (RUN.open && !ijoin) g_ic[1]++;   // a run is open and this draw is not its next
+                            : VI.instance_stream || !V.vin_dyn ? 6 : (k.vin_u | k.vin_s) ? 7 : k.fs_variant != DMSH_VK_MOD_BASE ? 10 : !lay.push || !vka_enc_on() ? 8 : 9]++;
+        else if (RUN.open && !ijoin) { g_ic[1]++; if (p != RUN.base.p) g_ic[10]++; else if (vka_enc_total() != RUN.mark) g_ic[11]++; }   // a run is open and this draw is not its next: another pipeline, something recorded since, or (the rest) another mesh or streams
         else if (!RUN.open && !g_ia.valid) g_ic[2]++;   // nothing to start a run from
     }
     if (!ijoin) {
